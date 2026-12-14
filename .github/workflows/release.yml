@@ -1,0 +1,51 @@
+name: Publish Windows release
+
+on:
+  push:
+    branches: ['incoming/*']
+
+concurrency: publish
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Verify signed packages and assemble portable ZIP
+        shell: pwsh
+        run: |
+          $doc = [System.Text.Json.JsonDocument]::Parse([IO.File]::ReadAllText("$PWD/update.json")).RootElement
+          $payload = $doc.GetProperty('payload')
+          $key = [Security.Cryptography.ECDsa]::Create()
+          $read = 0
+          $key.ImportSubjectPublicKeyInfo([Convert]::FromBase64String('MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEbiFqkrv5Sf7ztO9Qgpk6L+Vg+C+RNesWTDtQ+14zZcGCMDW4vIm6RYPYWh3wD/4tWUp/VfDyvrOnUhdbJgJOXw=='), [ref]$read)
+          $bytes = [Text.Encoding]::UTF8.GetBytes($payload.GetRawText())
+          if (-not $key.VerifyData($bytes, $doc.GetProperty('signature').GetBytesFromBase64(), [Security.Cryptography.HashAlgorithmName]::SHA256)) {
+            throw 'Invalid release signature'
+          }
+          foreach ($asset in 'desktop.zip', 'plugins.zip', 'ui.zip', 'assets.zip', 'portable.json') {
+            if ((Get-FileHash $asset).Hash -ne $payload.GetProperty('sha256').GetProperty($asset).GetString()) { throw $asset }
+            if ($asset.EndsWith('.zip')) { [IO.Compression.ZipFile]::ExtractToDirectory("$PWD/$asset", "$PWD/portable") }
+          }
+          Copy-Item portable.json portable/
+          [IO.Compression.ZipFile]::CreateFromDirectory("$PWD/portable", "$PWD/poe-v-portable-win-x64.zip")
+
+      - name: Publish
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $info = (Get-Content update.json -Raw | ConvertFrom-Json).payload
+          $tag = "portable-$($info.revision)"
+          $release = gh release list --json 'tagName,isDraft' | ConvertFrom-Json | Where-Object tagName -eq $tag
+          if (-not $release) {
+            gh release create $tag --draft --target main --title "POE 小帮手 · Windows x64 · $($info.version)" --notes '首次使用请下载 poe-v-portable-win-x64.zip，解压后运行 PoeZ.App.exe。其他文件由客户端自动下载。'
+          }
+          if (-not $release -or $release.isDraft) {
+            gh release upload $tag poe-v-portable-win-x64.zip update.json portable.json desktop.zip plugins.zip ui.zip assets.zip --clobber
+            gh release edit $tag --draft=false --latest
+          }
+          gh api --method DELETE "repos/$env:GITHUB_REPOSITORY/git/refs/heads/$env:GITHUB_REF_NAME"
